@@ -21,6 +21,7 @@ env/
 videos/
 logdir/
 runs/
+notebooks/images/
 tb/
 tmp/
 *.mp4

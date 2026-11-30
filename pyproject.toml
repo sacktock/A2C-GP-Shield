@@ -23,6 +23,8 @@ dependencies = [
   "tqdm>=4.66.5",
   "ruamel.yaml>=0.18.0,<0.20.0",
   "pygame>=2.6.1",
+  "notebook>=7.6.5",
+  "matplotlib>=3.11.2",
 ]
 
 [project.scripts]
