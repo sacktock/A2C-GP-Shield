@@ -132,6 +132,29 @@ tensorboard --logdir ./logdir/cartpole
 
 Cartpole and mountain car render RGB frames. Pass `--record_video True` to wrap the training and evaluation environments with Gymnasium's `RecordVideo` wrapper. Videos are written under `./videos/<env_id>/<reward_id>/`.
 
+## Diagnostics
+
+Two commands in `diagnostics/` load `gpshield/configs.yaml` the same way training does. Each one collects the config's prefill (`run.prefill_policy`, `backup` in the defaults) and fits the GP on it. The check then runs at the environment's reset state, with the backup policy proposing the action and serving as the backup.
+
+Run them from the repository root, so the `diagnostics` package is importable:
+
+```bash
+python -m diagnostics.projected_tail --configs cartpole
+python -m diagnostics.timing --configs cartpole --output latex
+```
+
+Config overrides are the same flags as `gpshield`:
+
+```bash
+python -m diagnostics.projected_tail --configs obstacle --seed 1 --run.prefill 200
+```
+
+`--output latex` prints a LaTeX `tabular`. The default is a Markdown table.
+
+**Projected tails** (`diagnostics.projected_tail`). For each constraint normal, this reports the worst empirical rate at which posterior samples exceed the Gaussian shield's μ + zσ, a one-sided 95% Clopper–Pearson upper bound on that rate, and the nominal Gaussian tail 1 − Φ(z). The levels are z = 1.64, 2.33, 2.58, 3.09, and 3.82. `consistent` reuses one posterior draw for the whole trajectory. `redraw` draws a new one at every step, which is the sampling scheme moment matching represents. The default is 5000 trajectories (`--num-trajectories`).
+
+**Timing** (`diagnostics.timing`). Wall time of one Gaussian shield check and one sampling check. The sampling check rolls out every sample and does not stop early. The default grid is horizons 5, 10, 20, 40, 100 and sample counts 2, 5, 10, 50, 100, 500, 1000, 5000 (`--horizons`, `--samples`). Each cell is timed once, after one untimed call of the same size.
+
 ## Tests
 
 With uv:

@@ -278,7 +278,7 @@ class MGPR:
         iL = matrix_diagonal(1 / lengthscales)
         iN = jnp.matmul(inp, iL)
 
-        B = jnp.matmul(iL, cov[0, ...]) + jnp.eye(n_ins)
+        B = jnp.matmul(jnp.matmul(iL, cov[0, ...]), iL) + jnp.eye(n_ins)
 
         t = matrix_transpose(jnp.linalg.solve(B, matrix_transpose(iN)))
 

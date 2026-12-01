@@ -7,7 +7,7 @@ defaults:
 
   run:  
     prefill: 400
-    prefill_policy: backup
+    prefill_policy: random
     num_frames: 1000
     post_hoc_frames: 4000
     train_ratio: 64
@@ -23,8 +23,8 @@ defaults:
   shield:
     lookahead: 20
     sigma_coef: 3.82
-    num_samples: 10
-    
+    num_samples: 512
+
   gp:
     learning_rate: 0.01
     num_optim_iters: 100
@@ -71,42 +71,6 @@ defaults:
       gae_lambda: 0.95
       polyak_tau: 0.02
       slow_reg_coef: 1.0
-
-test:
-
-  run:
-    prefill: 1000
-    prefill_policy: random
-
-  shield:
-    num_samples: 5000
-
-  gp:
-    # decrease learning rate and increase iters???
-    learning_rate: 0.001
-    num_optim_iters: 5000
-    batch_size: -1
-    buffer_size: 1000
-    sparse: False
-    collapsed: False
-
-test2:
-
-  run:
-    prefill: 5000
-    prefill_policy: random
-
-  shield:
-    num_samples: 5000
-
-  gp:
-    learning_rate: 0.001
-    num_optim_iters: 20000
-    batch_size: -1
-    buffer_size: 5000
-    num_inducing_inputs: 500
-    sparse: True
-    collapsed: True
 
 cartpole:
 
