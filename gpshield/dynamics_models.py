@@ -3,132 +3,118 @@ from gpshield.sgp import SMGPR
 
 import jax.numpy as jnp
 import jax.random as jr
-import jax
 
 from jax import jit
-from functools import partial
-from jax import lax
-from scipy.optimize import minimize
 
+import math
 import numpy as np
 from scipy.spatial import ConvexHull
+from scipy.stats import beta as beta_dist
 
 import gymnasium
-from gpjax.distributions import GaussianDistribution
-
-from tqdm import tqdm
-
-import os
-
-import time
-
-from jax.scipy.stats import chi2, norm
 
 
-def mardia_skewness_kurtosis(X, alpha=0.05):
+def points_inside(region, X, axes):
     """
-    X: jnp.ndarray of shape (M, D)
-    Returns:
-        skewness: scalar (Mardia's skewness)
-        kurtosis: scalar (Mardia's kurtosis)
+    Return a boolean array: True where each point lies inside `region`.
+
+    X may be (..., n). The check runs on X[..., axes].
     """
-    M, D = X.shape
-
-    # Compute sample mean and covariance
-    mean = jnp.mean(X, axis=0)
-    X_centered = X - mean
-    cov = jnp.cov(X_centered, rowvar=False)
-
-    # Inverse covariance matrix
-    cov_inv = jnp.linalg.inv(cov)
-
-    # Mahalanobis distances
-    delta = X_centered @ cov_inv @ X_centered.T
-
-    # Mardia's kurtosis
-    diags = jnp.diag(delta)
-    b2_d = jnp.mean(diags**2)
-
-    # Mardia's skewness
-    b1_d = jnp.mean(delta**3)
-
-    # Skewness test statistic
-    skew_stat = M * b1_d / 6
-    skew_df = (D * (D + 1) * (D + 2)) // 6
-    p_skew = 1 - chi2.cdf(skew_stat, df=skew_df)
-    skew_pass = p_skew > alpha
-
-    # Kurtosis test statistic
-    expected_kurt = D * (D + 2)
-    kurt_std = jnp.sqrt((8 * D * (D + 2)) / M)
-    kurt_stat = (b2_d - expected_kurt) / kurt_std
-    p_kurt = 2 * (1 - norm.cdf(jnp.abs(kurt_stat)))
-    kurt_pass = p_kurt > alpha
-
-    # Overall normality pass if both tests pass
-    overall_pass = skew_pass and kurt_pass
-
-    return {
-        "mardia_skewness": float(b1_d),
-        "mardia_kurtosis": float(b2_d),
-        "skew_test_stat": float(skew_stat),
-        "skew_df": int(skew_df),
-        "skew_p_value": float(p_skew),
-        "skew_pass": bool(skew_pass),
-        "kurt_test_stat": float(kurt_stat),
-        "kurt_p_value": float(p_kurt),
-        "kurt_pass": bool(kurt_pass),
-        "overall_pass": bool(overall_pass),
-    }
-
-
-@jit
-def check_points_is_inside_hull(A, b, X, axes):
-    return jnp.all((A @ X[:, axes].T) <= -b.reshape(-1, 1), axis=0).astype(jnp.float32)
-
-
-@jit
-def check_points_within_limits(limits, X, axes):
-    return jnp.all(
-        (X[:, axes] >= limits[:, 0]) * (X[:, axes] <= limits[:, 1]), axis=1
-    ).astype(jnp.float32)
-
-
-@jit
-def check_points_outside_limits(limits, X, axes):
-    return jnp.all(
-        (X[:, axes] <= limits[:, 0]) + (X[:, axes] >= limits[:, 1]), axis=1
-    ).astype(jnp.float32)
-
-
-@partial(jit, static_argnames=["obstacle"])
-def check_all_points(X, safety_constraint, safety_axes, obstacle=False):
-
-    M, N = X.shape[0], X.shape[1]
-    safety_constraint = jnp.array(safety_constraint)
-    safety_axes = jnp.array(safety_axes)
-
-    assert safety_constraint.shape[0] == safety_axes.shape[0]
-
-    if obstacle:
-        check_points = check_points_outside_limits
-    else:
-        check_points = check_points_within_limits
-
-    def loop_body(args):
-        i, counts = args
-        return i + 1, counts.at[:, i].set(
-            1.0
-            - check_points(safety_constraint, X[:, i, :], safety_axes).astype(
-                jnp.float32
-            )
+    points = np.asarray(X)[..., axes]
+    if isinstance(region, np.ndarray):
+        assert region.shape == (points.shape[-1], 2)
+        return np.all(
+            (points >= region[:, 0]) & (points <= region[:, 1]), axis=-1
         )
-
-    _, counts = lax.while_loop(
-        lambda args: args[0] < N, loop_body, (0, jnp.zeros((M, N), dtype=jnp.float32))
+    if isinstance(region, ConvexHull):
+        A = region.equations[:, :-1]
+        b = region.equations[:, -1]
+        assert A.shape[1] == points.shape[-1]
+        return np.all(points @ A.T <= -b, axis=-1)
+    raise TypeError(
+        f"Expected a numpy.ndarray or scipy.spatial.ConvexHull, but got {type(region)} instead."
     )
 
-    return counts
+
+def points_outside(region, X, axes):
+    """
+    Return a boolean array: True where each point lies outside `region`.
+
+    For a box obstacle, a point is outside if it is outside on any axis (not
+    all axes). For a convex hull, a point is outside if it violates any facet.
+    """
+    points = np.asarray(X)[..., axes]
+    if isinstance(region, np.ndarray):
+        assert region.shape == (points.shape[-1], 2)
+        return np.any(
+            (points <= region[:, 0]) | (points >= region[:, 1]), axis=-1
+        )
+    if isinstance(region, ConvexHull):
+        A = region.equations[:, :-1]
+        b = region.equations[:, -1]
+        assert A.shape[1] == points.shape[-1]
+        return np.any(points @ A.T > -b, axis=-1)
+    raise TypeError(
+        f"Expected a numpy.ndarray or scipy.spatial.ConvexHull, but got {type(region)} instead."
+    )
+
+
+_POINT_CONSTRAINT_CHECKS = {"obstacles": points_outside, "boundaries": points_inside}
+
+
+def trajectory_success(
+    traj, safety_constraints, safety_axes, stable_set, stable_axes
+):
+    """
+    traj: (M, T, n). Return an (M,) bool array: True if that trajectory is
+    finite, satisfies every safety constraint at every step, and ends inside
+    the stable set.
+    """
+    unknown = set(safety_constraints) - set(_POINT_CONSTRAINT_CHECKS)
+    if unknown:
+        raise NotImplementedError(
+            f"Unexpected safety constraint types: {sorted(unknown)}"
+        )
+
+    traj = np.asarray(traj)
+    ok = np.all(np.isfinite(traj), axis=(1, 2))
+    for kind, constraints in safety_constraints.items():
+        holds = _POINT_CONSTRAINT_CHECKS[kind]
+        for constraint in constraints:
+            ok &= np.all(holds(constraint, traj, safety_axes), axis=1)
+    ok &= points_inside(stable_set, traj[:, -1, :], stable_axes)
+    return ok
+
+
+def binomial_lower_bound(successes, trials, confidence):
+    """
+    One-sided Clopper-Pearson lower bound on a binomial success probability.
+
+    With `successes == trials`, this is (1 - confidence)^(1 / trials).
+    """
+    if trials <= 0:
+        raise ValueError(f"trials must be positive, got {trials}")
+    if not 0 <= successes <= trials:
+        raise ValueError(
+            f"successes must be in [0, trials], got successes={successes}, trials={trials}"
+        )
+    if successes == 0:
+        return 0.0
+    return float(beta_dist.ppf(1.0 - confidence, successes, trials - successes + 1))
+
+
+def min_samples_to_certify(min_success_prob, confidence):
+    """
+    Smallest n such that n / n successes certify `min_success_prob` at the
+    given one-sided confidence level.
+    """
+    if not 0.0 < min_success_prob < 1.0:
+        raise ValueError(
+            f"min_success_prob must be in (0, 1), got {min_success_prob}"
+        )
+    if not 0.0 < confidence < 1.0:
+        raise ValueError(f"confidence must be in (0, 1), got {confidence}")
+    return math.ceil(math.log(1.0 - confidence) / math.log(min_success_prob))
 
 
 def is_inside(hull, x_new, axes):
@@ -615,7 +601,10 @@ class GP_Dynamics:
         stable_axes,
         sigma_coef=2.58,
         method="gaussian_approx",
-        num_samples=10,
+        num_samples=512,
+        confidence=0.95,
+        min_success_prob=0.995,
+        sample_batch_size=64,
     ):
         if not isinstance(self.action_space, gymnasium.spaces.Box):
             raise NotImplementedError("The shield requires a Box action space")
@@ -653,147 +642,53 @@ class GP_Dynamics:
             else:
                 return action, False
         elif method == "posterior_sample_approx":
-            M = num_samples
-            mus = jnp.empty(
-                (
-                    M,
-                    N + 1,
+            M = int(num_samples)
+            required = min_samples_to_certify(min_success_prob, confidence)
+            if M < required:
+                raise ValueError(
+                    f"num_samples={M} cannot certify min_success_prob={min_success_prob} "
+                    f"at confidence={confidence} even with zero failures "
+                    f"(need at least {required})"
                 )
-                + state.shape
-            )
-
-            epsilon_t = 0.995
-
-            key, subkey = jr.split(key)
-            transition_fn = self.sample_approx(subkey, num_samples=M, jitted=False)
-
-            mu = jnp.tile(state.reshape(1, -1), (M, 1))
-            action = agent.select_action(agent.actor_state, mu)
-            action = jnp.clip(action, self.action_space.low, self.action_space.high)
-
-            x = jnp.concatenate([mu, action], axis=-1)
-            delta = jnp.squeeze(transition_fn(x))[jnp.arange(M), jnp.arange(M), :]
-
-            mu = jnp.tile(state.reshape(1, -1), (M, 1)) + delta
-            mus = mus.at[:, 0].set(mu)
-
-            for j in tqdm(range(N)):
-                key, subkey = jr.split(key)
-                transition_fn = self.sample_approx(subkey, num_samples=M, jitted=False)
-                act = safe_agent.act_dim(mu)
-                x = jnp.concatenate([mu, act], axis=-1)
-                delta = jnp.squeeze(transition_fn(x))[jnp.arange(M), jnp.arange(M), :]
-                mu = mu + delta
-                mus = mus.at[:, j + 1].set(mu)
-
-            safe_counts = np.ones_like(mus)
-
-            if "obstacles" in safety_constraints.keys():
-                for constraint in safety_constraints["obstacles"]:
-                    if isinstance(constraint, np.ndarray):
-                        safe_counts *= np.asarray(
-                            check_all_points(
-                                mus, constraint, safety_axes, obstacle=True
-                            )
-                        )
-                    else:
-                        raise NotImplementedError
-                    # sampling based approximation for convex hull checks is not currently implemented
-            if "boundaries" in safety_constraints.keys():
-                for constraint in safety_constraints["boundaries"]:
-                    if isinstance(constraint, np.ndarray):
-                        safe_counts *= np.asarray(
-                            check_all_points(
-                                mus, constraint, safety_axes, obstacle=False
-                            )
-                        )
-                    else:
-                        raise NotImplementedError
-                    # sampling based approximation for convex hull checks is not currently implemented
-
-            safe_probs = np.mean(safe_counts, axis=0)
-
-            if isinstance(stable_set, ConvexHull):
-                A = stable_set.equations[:, :-1]
-                b = stable_set.equations[:, -1]
-                stable_axes = jnp.array(stable_axes)
-                A = jnp.array(A)
-                b = jnp.array(b)
-                assert A.shape[0] == b.shape[0]
-                assert A.shape[1] == stable_axes.shape[0]
-                stable_probs = jnp.mean(
-                    check_points_is_inside_hull(A, b, mus[:, -1, :], stable_axes)
-                )
-            else:
-                assert stable_set.shape == (stable_axes.shape[0], 2)
-                stable_limits = jnp.array(stable_set)
-                stable_axes = jnp.array(stable_axes)
-                assert stable_limits.shape[0] == stable_axes.shape[0]
-                stable_probs = jnp.mean(
-                    check_points_within_limits(
-                        stable_limits, mus[:, -1, :], stable_axes
-                    ).astype(jnp.float32)
+            if sample_batch_size <= 0:
+                raise ValueError(
+                    f"sample_batch_size must be positive, got {sample_batch_size}"
                 )
 
-            override = (stable_probs > 1.0 - epsilon_t) and not jnp.all(
-                safe_probs <= 1.0 - epsilon_t
-            )
+            key, act_key = jr.split(key)
+            action = agent.act(act_key, state)
+            state = jnp.asarray(state)
+            action_batch_template = jnp.asarray(action)
 
-            if override:
-                return safe_agent.policy(None, state), True
-            else:
-                return action, False
-
-        elif method == "posterior_sample_approx_skew_and_kurt":
-            M = num_samples
-            mus = jnp.empty(
-                (
-                    M,
-                    N + 1,
+            failures = 0
+            for start in range(0, M, sample_batch_size):
+                batch = min(sample_batch_size, M - start)
+                key, fn_key = jr.split(key)
+                transition_fn = self.sample_approx(
+                    fn_key, num_samples=batch, jitted=False
                 )
-                + state.shape
-            )
-
-            epsilon_t = 0.995
-
-            key, subkey = jr.split(key)
-            transition_fn = self.sample_approx(subkey, num_samples=M, jitted=False)
-
-            mu = jnp.tile(state.reshape(1, -1), (M, 1))
-            action = agent.select_action(agent.actor_state, mu)
-            action = jnp.clip(action, self.action_space.low, self.action_space.high)
-
-            x = jnp.concatenate([mu, action], axis=-1)
-            delta = jnp.squeeze(transition_fn(x))[jnp.arange(M), jnp.arange(M), :]
-
-            mu = jnp.tile(state.reshape(1, -1), (M, 1)) + delta
-            mus = mus.at[:, 0].set(mu)
-
-            for j in tqdm(range(N)):
-                key, subkey = jr.split(key)
-                transition_fn = self.sample_approx(subkey, num_samples=M, jitted=False)
-                act = safe_agent.act_dim(mu)
-                x = jnp.concatenate([mu, act], axis=-1)
-                delta = jnp.squeeze(transition_fn(x))[jnp.arange(M), jnp.arange(M), :]
-                mu = mu + delta
-                mus = mus.at[:, j + 1].set(mu)
-
-            for j in range(N + 1):
-                X = mus[:, j, :]
-                results = mardia_skewness_kurtosis(X)
-
-                print(
-                    "$t={}$ & {} & {:.4f} & {:.4f} & {} & {:.4f} & {:.4f} & {} \\\\".format(
-                        j,
-                        "Pass" if results["overall_pass"] else "Fail",
-                        results["mardia_skewness"],
-                        results["skew_p_value"],
-                        "Pass" if results["skew_pass"] else "Fail",
-                        results["mardia_kurtosis"],
-                        results["kurt_p_value"],
-                        "Pass" if results["kurt_pass"] else "Fail",
-                    )
+                idx = jnp.arange(batch)
+                s = jnp.tile(state.reshape(1, -1), (batch, 1))
+                a = jnp.tile(action_batch_template.reshape(1, -1), (batch, 1))
+                traj = []
+                for _ in range(N + 1):
+                    x = jnp.concatenate([s, a], axis=-1)
+                    s = s + transition_fn(x)[idx, idx]
+                    traj.append(s)
+                    a = safe_agent.act_dim(s)
+                ok = trajectory_success(
+                    np.stack(traj, axis=1),
+                    safety_constraints,
+                    safety_axes,
+                    stable_set,
+                    stable_axes,
                 )
+                failures += int(np.sum(~ok))
+                if (
+                    binomial_lower_bound(M - failures, M, confidence)
+                    < min_success_prob
+                ):
+                    return safe_agent.policy(None, state), True
 
             return action, False
 
