@@ -23,10 +23,18 @@ def main(argv=None):
     parser.add_argument("--output", choices=("md", "latex"), default="md")
     parser.add_argument("--num-trajectories", type=int, default=5000)
     parser.add_argument("--sample-batch-size", type=int, default=64)
+    parser.add_argument(
+        "--prefill-reset-every",
+        type=int,
+        default=None,
+        help="Reset the prefill episode every this many steps, past the safety boundary.",
+    )
     args, config_argv = parser.parse_known_args(argv)
 
     config = load_config(config_argv)
-    env, dynamics, key, state, backup = prepare(config)
+    env, dynamics, key, state, backup = prepare(
+        config, prefill_reset_every=args.prefill_reset_every
+    )
     horizon = int(config.shield.lookahead)
     action, mus, covs = gaussian_plan(
         dynamics, key, state, backup, backup, horizon
