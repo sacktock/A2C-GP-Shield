@@ -26,16 +26,49 @@ def load_config(argv):
     return Flags(config).parse(other)
 
 
-def prepare(config):
+def _collect_prefill(key, env, agent, timesteps, reset_every):
+    """Transitions from `agent`. Reset every `reset_every` steps, ignoring safety termination."""
+    from gpshield.run import rollout
+
+    if not reset_every:
+        return rollout(key, env, agent, timesteps)
+
+    states, actions, next_states = [], [], []
+    state, _ = env.reset()
+    steps_since_reset = 0
+    for _ in range(timesteps):
+        key, subkey = jr.split(key)
+        action = np.asarray(agent.policy(subkey, state))
+        next_state = np.asarray(env.apply_step(np.asarray(state), action))
+        states.append(np.asarray(state))
+        actions.append(action)
+        next_states.append(next_state)
+        steps_since_reset += 1
+        if steps_since_reset >= reset_every:
+            state, _ = env.reset()
+            steps_since_reset = 0
+        else:
+            state = next_state
+    print(
+        f"Prefill: {timesteps} transitions, reset every {reset_every} steps "
+        f"({int(np.ceil(timesteps / reset_every))} episodes)",
+        file=sys.stderr,
+    )
+    return states, actions, None, None, next_states
+
+
+def prepare(config, prefill_reset_every=None):
     """
     Fit a GP on the config's prefill and return the reset state and backup policy.
 
     The backup is both the action being checked and the shield's backup.
+    `prefill_reset_every` resets the prefill episode on that period and does not
+    stop when the state leaves the safe set.
     """
     from gpshield.agents import Random_Agent
     from gpshield.common.buffer import TransitionBuffer
     from gpshield.dynamics_models import GP_Dynamics
-    from gpshield.run import make_env, rollout
+    from gpshield.run import make_env
 
     print(config, file=sys.stderr)
     env = make_env(
@@ -56,8 +89,8 @@ def prepare(config):
         )
 
     key, subkey = jr.split(key)
-    states, actions, _, _, next_states = rollout(
-        subkey, env, prefill_agent, int(config.run.prefill)
+    states, actions, _, _, next_states = _collect_prefill(
+        subkey, env, prefill_agent, int(config.run.prefill), prefill_reset_every
     )
     buffer = TransitionBuffer(
         int(config.gp.buffer_size), env.observation_space, env.action_space
